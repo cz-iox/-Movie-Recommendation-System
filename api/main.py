@@ -1,5 +1,6 @@
 from fastapi import FastAPI, HTTPException
 import pandas as pd 
+import numpy as np
 from sklearn.metrics.pairwise import cosine_similarity
 import pickle
 from pydantic import BaseModel
@@ -11,7 +12,6 @@ from scripts.retrain_svd import retrain
 from apscheduler.schedulers.background import BackgroundScheduler
 import httpx
 from dotenv import load_dotenv
-
 
 
 scheduler = BackgroundScheduler()
@@ -40,6 +40,9 @@ knn_model = None
 user_item_sparse = None
 user_id_map = None
 movie_id_to_idx = None
+plot_emb = None
+plot_rows = None
+popular_ids = None
 
 def scheduled_retrain():
     global algorithm
@@ -54,6 +57,8 @@ def scheduled_retrain():
 def load():
     global movies_content, ratings, tfidf_matrix, algorithm, indices
     global knn_model, user_item_sparse, user_id_map, movie_id_to_idx
+    global plot_emb, plot_rows
+    global popular_ids
     
     movies_content = pd.read_pickle("models/movies_content.pkl")
     ratings = pd.read_pickle("models/ratings.pkl")
@@ -70,7 +75,15 @@ def load():
         user_id_map = pickle.load(f)
     with open("models/movie_id_to_idx.pkl", "rb") as f:
         movie_id_to_idx = pickle.load(f)
-        
+    
+    plot_emb = np.load("models/plot_embeddings.npy")
+    plot_ids = np.load("models/plot_movie_ids.npy")
+    plot_index = {int(m): i for i, m in enumerate(plot_ids)}    
+    plot_rows = movies_content["movieId"].map(plot_index).fillna(-1).astype(int).to_numpy()
+    
+    counts = ratings["movieId"].value_counts()
+    popular_ids = set(counts[counts >= 20].index)
+    
     indices = pd.Series(movies_content.index, index=movies_content["title"])
     print("All models loaded successfully! ")
     scheduler.add_job( scheduled_retrain, "interval", hours=24, id="retrain_svd_job")
@@ -161,6 +174,28 @@ def content_recommendations(movie_title: str, userToken: str | None = None):
     candidates = candidates[~candidates["movieId"].isin(rated_ids)]
     return candidates.head(10).to_dict(orient="records")
 
+@app.get("/recommendations/story/{movie_id}")
+def story_recommendations(movie_id: int, userToken: str | None = None, n: int = 10):
+    movie_ids = movies_content["movieId"].to_numpy()
+    pos = np.flatnonzero(movie_ids == movie_id)
+    if len(pos) == 0 or plot_rows[pos[0]] < 0:
+        raise HTTPException(status_code=404, detail="No plot for this movie")
+    i = pos[0]
+
+    genre = cosine_similarity(tfidf_matrix[i], tfidf_matrix).ravel()
+    has_plot = plot_rows >= 0
+    plot = np.zeros(len(movie_ids))
+    plot[has_plot] = plot_emb[plot_rows[has_plot]] @ plot_emb[plot_rows[i]]
+    rating = movies_content["weighted_rating"].fillna(0).to_numpy() / 5
+
+    score = 0.6 * plot + 0.25 * genre + 0.15 * rating
+    excluded = get_rated_movie_ids(userToken) | {movie_id}
+    score[movies_content["movieId"].isin(excluded).to_numpy()] = -np.inf
+
+    score[~movies_content["movieId"].isin(popular_ids).to_numpy()] = -np.inf
+    top = np.argsort(score)[::-1][:n]
+    return movies_content.iloc[top][["movieId", "title", "genres"]].to_dict(orient="records")
+
 @app.get("/recommendations/user/{user_id}")
 def user_recommendations(user_id: int, n: int = 10):
     all_movies_ids = movies_content["movieId"].unique()
@@ -224,6 +259,36 @@ def onboarding_by_movies(request: MovieOnBoardingRequest):
 class GenresOnBoardingRequest(BaseModel):
     genres: list[str]
     userToken: str | None = None
+    
+@app.post("/recommendations/story-for-you")
+def story_for_you(request: MovieOnBoardingRequest, n: int = 10):
+    ratings_map = get_user_rating(request.userToken) if request.userToken else {}
+    picked = {int(movies_content.loc[indices[t], "movieId"]) for t in request.titles if t in indices}
+    seeds = picked | {m for m, r in ratings_map.items() if r >= 4}
+
+    movie_ids = movies_content["movieId"].to_numpy()
+    has_plot = plot_rows >= 0
+    excluded = movies_content["movieId"].isin(picked | set(ratings_map)).to_numpy()
+    excluded = excluded | ~movies_content["movieId"].isin(popular_ids).to_numpy()
+    rating = movies_content["weighted_rating"].fillna(0).to_numpy() / 5
+    ranked = []
+    for seed in seeds:
+        pos = np.flatnonzero(movie_ids == seed)
+        if len(pos) == 0 or plot_rows[pos[0]] < 0:
+            continue
+        i = pos[0]
+        genre = cosine_similarity(tfidf_matrix[i], tfidf_matrix).ravel()
+        score = np.full(len(movie_ids), -np.inf)
+        score[has_plot] = (0.6 * (plot_emb[plot_rows[has_plot]] @ plot_emb[plot_rows[i]])
+                           + 0.25 * genre[has_plot] + 0.15 * rating[has_plot])
+        score[excluded] = -np.inf
+        top = np.argsort(score)[::-1][:n]
+        ranked.append(top[np.isfinite(score[top])])
+    if not ranked:
+        raise HTTPException(status_code=404, detail="No liked or picked movies with plots")
+
+    chosen = list(dict.fromkeys(j for group in zip(*ranked) for j in group))[:n]
+    return movies_content.iloc[chosen][["movieId", "title", "genres"]].to_dict(orient="records")
     
 @app.post("/recommendations/onboarding/genres")
 def onboarding_by_genres(request: GenresOnBoardingRequest):
